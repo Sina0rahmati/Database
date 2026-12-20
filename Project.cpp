@@ -1,7 +1,3 @@
-// Sina Database - educational in-memory DBMS with file persistence.
-// Features: INT/STRING/FLOAT types, NULL / NOT NULL, composite primary keys,
-// composite + self-referencing foreign keys, automatic indexes, atomic saves
-// with rollback, and a small SQL subset.
 // Build:  g++ -std=c++17 -O2 -Wall -Wextra sina_db.cpp -o sina_db
 #include <algorithm>
 #include <cctype>
@@ -25,10 +21,8 @@
 #include <utility>
 #include <vector>
 
-// ---------------------------------------------------------------- helpers ---
-enum class DataType { INT = 0, STRING = 1, FLOAT = 2 };  // numeric values are persisted
+enum class DataType { INT = 0, STRING = 1, FLOAT = 2 };
 
-// A cell value: std::nullopt is SQL NULL (never equal to anything, not indexed).
 using Value = std::optional<std::string>;
 
 const char* typeName(DataType t) {
@@ -76,9 +70,6 @@ bool isIdentifier(const std::string& s) {
     });
 }
 
-// Validates a value for a type and produces its canonical text form
-// ("+007" -> "7", "1.50" -> "1.5"), so equality, indexes, PK and FK
-// comparisons work on the real value instead of on the raw spelling.
 bool tryCanonicalize(DataType type, const std::string& value, std::string& out) {
     switch (type) {
         case DataType::STRING:
@@ -95,14 +86,14 @@ bool tryCanonicalize(DataType type, const std::string& value, std::string& out) 
         }
         case DataType::FLOAT: {
             if (value.empty()) return false;
-            for (char ch : value)  // reject "nan", "inf", hex floats
+            for (char ch : value)
                 if (std::string_view("0123456789+-.eE").find(ch) == std::string_view::npos) return false;
             errno = 0;
             char* end = nullptr;
             double d = std::strtod(value.c_str(), &end);
             if (errno == ERANGE || end != value.c_str() + value.size() || !std::isfinite(d)) return false;
             char buf[64];
-            auto r = std::to_chars(buf, buf + sizeof buf, d);  // shortest round-trip form
+            auto r = std::to_chars(buf, buf + sizeof buf, d);
             if (r.ec != std::errc()) return false;
             out.assign(buf, r.ptr);
             return true;
@@ -111,28 +102,23 @@ bool tryCanonicalize(DataType type, const std::string& value, std::string& out) 
     return false;
 }
 
-// Length-prefixed so ("ab","c") and ("a","bc") can never collide.
 std::string encodeKey(const std::vector<std::string>& parts) {
     std::string out;
     for (const auto& p : parts) out += std::to_string(p.size()) + ":" + p;
     return out;
 }
 
-// Thrown when stdin is closed (Ctrl+D / end of piped input) so we can exit cleanly.
 struct InputClosed {};
 
-// ------------------------------------------------------------ data model ---
 struct Column {
     std::string name;
     DataType type;
-    bool primaryKey = false;  // several columns flagged => composite primary key
-    bool notNull = false;     // primary-key columns are implicitly NOT NULL
+    bool primaryKey = false;
+    bool notNull = false;
     Column(const std::string& n, DataType t, bool pk = false, bool nn = false)
         : name(n), type(t), primaryKey(pk), notNull(nn) {}
 };
 
-// FOREIGN KEY (columns...) REFERENCES refTable (refColumns...)
-// refColumns must be exactly the primary-key columns of refTable (any order).
 struct ForeignKey {
     std::vector<std::string> columns;
     std::string refTable;
@@ -184,7 +170,6 @@ public:
     }
     bool isNullable(std::size_t i) const { return !columns_[i].primaryKey && !columns_[i].notNull; }
 
-    // Returns the canonical value (or NULL) or throws a descriptive error.
     Value canonicalValue(std::size_t i, const Value& v) const {
         if (i >= columns_.size()) throw std::out_of_range("Column index out of range");
         if (!v) {
@@ -208,13 +193,12 @@ public:
     }
 };
 
-// WHERE column = value | column IS NULL | column IS NOT NULL.  No condition = all rows.
 struct Condition {
     enum Op { Eq, IsNull, IsNotNull } op = Eq;
     std::string column;
     Value value;
 };
-Condition eqCondition(const std::string& column, const Value& v) {  // NULL maps to IS NULL
+Condition eqCondition(const std::string& column, const Value& v) {
     Condition c;
     c.column = column;
     c.op = v ? Condition::Eq : Condition::IsNull;
@@ -222,7 +206,6 @@ Condition eqCondition(const std::string& column, const Value& v) {  // NULL maps
     return c;
 }
 
-// Width in terminal cells (counts UTF-8 code points, so Persian/Unicode text aligns).
 std::size_t displayWidth(const std::string& s) {
     std::size_t n = 0;
     for (unsigned char c : s) if ((c & 0xC0) != 0x80) ++n;
@@ -257,7 +240,6 @@ void printRecords(const TableSchema& s, const std::vector<const Record*>& rows) 
     std::cout << rows.size() << " row(s)\n";
 }
 
-// -------------------------------------------------------------- database ---
 class Database {
     using ValueIndex = std::map<std::string, std::set<int>>;
     std::string name_;
@@ -265,10 +247,7 @@ class Database {
     std::map<std::string, TableSchema> tables_;
     std::map<std::string, std::vector<std::unique_ptr<Record>>> data_;
     std::map<std::string, int> nextIds_;
-    // Indexes (all kept in sync on every write; NULLs are never indexed):
-    //  indexes_[table][column][value]  -> record IDs
-    //  pkIndex_[table][pkTuple]        -> record IDs (more than one means a violation)
-    //  fkIndex_[table][fk#][tuple]     -> child record IDs, tuple in the PARENT's PK order
+
     std::map<std::string, std::map<std::string, ValueIndex>> indexes_;
     std::map<std::string, ValueIndex> pkIndex_;
     std::map<std::string, std::vector<ValueIndex>> fkIndex_;
@@ -285,7 +264,6 @@ class Database {
         return static_cast<std::size_t>(i);
     }
 
-    // ---- keys --------------------------------------------------------------
     static std::vector<std::string> pkParts(const TableSchema& s, const std::vector<Value>& row) {
         std::vector<std::string> parts;
         for (std::size_t i : s.pkIndexes()) {
@@ -295,8 +273,7 @@ class Database {
         return parts;
     }
     static std::string pkKey(const TableSchema& s, const std::vector<Value>& row) { return encodeKey(pkParts(s, row)); }
-    // Tuple of the FK columns arranged in the parent's PK order; false if any part is NULL
-    // (a foreign key with a NULL part is not checked - SQL "MATCH SIMPLE").
+
     bool fkKey(const TableSchema& s, const ForeignKey& fk, const std::vector<Value>& row, std::string& out) const {
         const TableSchema& parent = getSchema(fk.refTable);
         std::vector<std::string> parts;
@@ -318,7 +295,6 @@ class Database {
         return out;
     }
 
-    // ---- index maintenance ------------------------------------------------
     void initIndexes(const std::string& table) {
         const auto& s = getSchema(table);
         for (const auto& c : s.getColumns()) indexes_[table][c.name];
@@ -366,8 +342,6 @@ class Database {
         }
     }
 
-    // ---- constraints ---------------------------------------------------------
-    // Checks one (already indexed) row: PK uniqueness and that every foreign key points at a real row.
     void verifyRow(const std::string& table, const Record& r) const {
         const auto& s = getSchema(table);
         if (!s.pkIndexes().empty()) {
@@ -388,8 +362,7 @@ class Database {
             }
         }
     }
-    // Is the row (identified by its primary key) referenced by some foreign key?
-    // Rows listed in `ignore` (same table only) don't count - used when deleting a group of rows.
+
     bool isReferenced(const std::string& parentTable, const std::vector<Value>& row, const std::set<int>& ignore = {}) const {
         const auto& ps = getSchema(parentTable);
         if (ps.pkIndexes().empty()) return false;
@@ -414,7 +387,7 @@ class Database {
             if (c.name.empty() || !names.insert(c.name).second)
                 throw std::runtime_error("Column names must be non-empty and unique");
     }
-    // `s` may be a table that is not stored yet (addTable) or already stored (load).
+
     void checkForeignKeys(const TableSchema& s) const {
         for (const auto& fk : s.getForeignKeys()) {
             if (fk.columns.empty() || fk.columns.size() != fk.refColumns.size())
@@ -443,9 +416,6 @@ class Database {
         }
     }
 
-    // ---- searching -----------------------------------------------------------
-    // Record IDs matching an optional condition. "ID" addresses the automatic record ID
-    // when the table has no column with that name.
     std::vector<int> matchingIds(const std::string& t, const std::optional<Condition>& cond) const {
         const auto& s = getSchema(t);
         std::vector<int> all;
@@ -467,12 +437,12 @@ class Database {
             return {};
         }
         const std::size_t col = static_cast<std::size_t>(ci);
-        if (cond->op != Condition::Eq) {  // NULLs are not indexed: scan
+        if (cond->op != Condition::Eq) {
             for (const auto& r : data_.at(t))
                 if (r->getValue(col).has_value() == (cond->op == Condition::IsNotNull)) all.push_back(r->getId());
             return all;
         }
-        if (!cond->value) return {};  // "= NULL" never matches in SQL
+        if (!cond->value) return {};
         std::string key;
         if (!tryCanonicalize(s.getColumns()[col].type, *cond->value, key)) return {};
         const auto& idx = indexes_.at(t).at(cond->column);
@@ -485,7 +455,6 @@ class Database {
         indexes_.erase(name); pkIndex_.erase(name); fkIndex_.erase(name); recordLookup_.erase(name);
     }
 
-    // ---- persistence -----------------------------------------------------------
     static bool readValue(std::istream& in, Value& v) {
         in >> std::ws;
         if (in.peek() == '"') { std::string s; if (!(in >> std::quoted(s))) return false; v = s; return true; }
@@ -496,7 +465,7 @@ class Database {
     }
     void loadFile() {
         std::ifstream in(fileName_);
-        if (!in || in.peek() == std::ifstream::traits_type::eof()) return;  // new database
+        if (!in || in.peek() == std::ifstream::traits_type::eof()) return;
         std::string magic;
         std::getline(in, magic);
         if (!magic.empty() && magic.back() == '\r') magic.pop_back();
@@ -521,7 +490,7 @@ class Database {
                 else in >> std::quoted(cn) >> type >> pk >> std::quoted(ft) >> std::quoted(fc);
                 if (!in || type < 0 || type > 2 || (pk != 0 && pk != 1) || (nn != 0 && nn != 1))
                     throw std::runtime_error("bad column definition in table " + name);
-                bool legacyFk = !ft.empty();  // V2/V3 per-column foreign key (always required)
+                bool legacyFk = !ft.empty();
                 cols.emplace_back(cn, static_cast<DataType>(type), pk == 1, nn == 1 || legacyFk);
                 if (legacyFk) fks.push_back({{cn}, ft, {fc}});
             }
@@ -578,8 +547,6 @@ public:
     Database(const Database&) = delete;
     Database& operator=(const Database&) = delete;
 
-    // Atomic save: write a temp file, then rename over the real file, so a crash
-    // or full disk can never leave a half-written database behind.
     void save() const {
         const std::string tmp = fileName_ + ".tmp";
         {
@@ -701,7 +668,7 @@ public:
         data_[t].push_back(std::move(rec));
         indexRecord(t, *p);
         try { verifyRow(t, *p); save(); }
-        catch (...) {  // roll back so memory and disk never diverge
+        catch (...) {
             removeFromIndexes(t, *p); data_[t].pop_back(); --nextIds_[t];
             throw;
         }
@@ -714,7 +681,6 @@ public:
         return result;
     }
 
-    // UPDATE t SET setCol = newV [WHERE ...]. All-or-nothing; returns the number of matched rows.
     int updateRecords(const std::string& t, const std::string& setCol, const Value& newV, const std::optional<Condition>& cond) {
         const auto& s = getSchema(t);
         const std::size_t si = columnIndex(s, setCol);
@@ -747,8 +713,6 @@ public:
         return static_cast<int>(ids.size());
     }
 
-    // DELETE FROM t [WHERE ...]. All-or-nothing; blocked while a row is referenced by a foreign key
-    // (rows referenced only by other rows of the same deleted group are fine).
     int deleteWhere(const std::string& t, const std::optional<Condition>& cond) {
         getSchema(t);
         const std::vector<int> ids = matchingIds(t, cond);
@@ -792,7 +756,6 @@ public:
     }
 };
 
-// ------------------------------------------------------------------- I/O ---
 std::string readLine(const std::string& prompt) {
     std::cout << prompt;
     std::string line;
@@ -814,7 +777,7 @@ bool askYesNo(const std::string& prompt) {
     std::string a = readLine(prompt);
     return a == "y" || a == "Y";
 }
-// In menus the exact text NULL means SQL NULL (use SQL mode with quotes for the literal text 'NULL').
+
 Value menuValue(const std::string& s) { return s == "NULL" ? Value{} : Value{s}; }
 
 void createTableMenu(Database& db) {
@@ -886,7 +849,6 @@ void dropMenu(Database& db) {
     } else std::cout << "Cancelled.\n";
 }
 
-// ------------------------------------------------------------ mini SQL ---
 struct Token {
     enum Kind { Word, Str, Sym } kind;
     std::string text;
@@ -899,7 +861,7 @@ std::vector<Token> tokenize(const std::string& q) {
     while (i < q.size()) {
         char ch = q[i];
         if (isSpaceChar(ch)) { ++i; continue; }
-        if (ch == '\'') {  // string literal; '' is an escaped quote
+        if (ch == '\'') {
             std::string s;
             bool closed = false;
             ++i;
@@ -945,7 +907,7 @@ public:
         if (atEnd() || t_[p_].kind != Token::Word) throw std::runtime_error("Expected a name");
         return t_[p_++].text;
     }
-    // A literal: 'text', a bare word/number, or the keyword NULL (quoted 'NULL' is plain text).
+
     Value value() {
         if (atEnd() || t_[p_].kind == Token::Sym) throw std::runtime_error("Expected a value");
         const Token& tk = t_[p_++];
