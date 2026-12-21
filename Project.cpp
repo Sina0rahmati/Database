@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
-#include <charconv>
+#include <cstdio>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -20,6 +20,11 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 enum class DataType { INT = 0, STRING = 1, FLOAT = 2 };
 
@@ -93,9 +98,11 @@ bool tryCanonicalize(DataType type, const std::string& value, std::string& out) 
             double d = std::strtod(value.c_str(), &end);
             if (errno == ERANGE || end != value.c_str() + value.size() || !std::isfinite(d)) return false;
             char buf[64];
-            auto r = std::to_chars(buf, buf + sizeof buf, d);
-            if (r.ec != std::errc()) return false;
-            out.assign(buf, r.ptr);
+            for (int prec = 15; prec <= 17; ++prec) {  // shortest text that round-trips (portable, no std::to_chars)
+                std::snprintf(buf, sizeof buf, "%.*g", prec, d);
+                if (std::strtod(buf, nullptr) == d) break;
+            }
+            out = buf;
             return true;
         }
     }
@@ -156,7 +163,10 @@ public:
     int getColumnIndex(const std::string& name) const {
         for (std::size_t i = 0; i < columns_.size(); ++i)
             if (columns_[i].name == name) return static_cast<int>(i);
-        return -1;
+        int found = -1;  // fall back to a case-insensitive match, only if unambiguous
+        for (std::size_t i = 0; i < columns_.size(); ++i)
+            if (iequals(columns_[i].name, name)) { if (found >= 0) return -1; found = static_cast<int>(i); }
+        return found;
     }
     std::vector<std::size_t> pkIndexes() const {
         std::vector<std::size_t> out;
@@ -445,7 +455,7 @@ class Database {
         if (!cond->value) return {};
         std::string key;
         if (!tryCanonicalize(s.getColumns()[col].type, *cond->value, key)) return {};
-        const auto& idx = indexes_.at(t).at(cond->column);
+        const auto& idx = indexes_.at(t).at(s.getColumns()[col].name);
         auto vi = idx.find(key);
         if (vi == idx.end()) return {};
         return std::vector<int>(vi->second.begin(), vi->second.end());
@@ -627,6 +637,7 @@ public:
     }
 
     const TableSchema& getTableSchema(const std::string& t) const { return getSchema(t); }
+    bool hasTable(const std::string& t) const { return tables_.count(t) > 0; }
 
     void showTables() const {
         std::cout << "Tables in " << name_ << ":\n";
@@ -780,13 +791,26 @@ bool askYesNo(const std::string& prompt) {
 
 Value menuValue(const std::string& s) { return s == "NULL" ? Value{} : Value{s}; }
 
+std::string readValidName(const std::string& prompt, const std::set<std::string>& used = {}) {
+    while (true) {
+        std::string n = trim(readLine(prompt));
+        if (!isIdentifier(n)) std::cout << "Invalid name: use letters, digits and '_' only, and do not start with a digit.\n";
+        else if (iequals(n, "ID")) std::cout << "'ID' is reserved (every record already has an automatic ID).\n";
+        else if (used.count(n)) std::cout << "That name is already used here.\n";
+        else return n;
+    }
+}
+
 void createTableMenu(Database& db) {
-    std::string name = readLine("Table name: ");
+    std::string name = readValidName("Table name: ");
+    if (db.hasTable(name)) { std::cout << "Table already exists: " << name << "\n"; return; }
     int count = readInt("Number of columns: ");
     if (count < 1) { std::cout << "A table needs at least one column.\n"; return; }
     std::vector<Column> cols;
+    std::set<std::string> usedNames;
     for (int i = 1; i <= count; ++i) {
-        std::string cn = readLine("Column " + std::to_string(i) + " name: ");
+        std::string cn = readValidName("Column " + std::to_string(i) + " name: ", usedNames);
+        usedNames.insert(cn);
         int t = 0;
         while (t < 1 || t > 3) t = readInt("Type of '" + cn + "' (1=INT, 2=STRING, 3=FLOAT): ");
         bool nn = askYesNo("Is '" + cn + "' NOT NULL? (y/n): ");
@@ -822,7 +846,8 @@ void insertMenu(Database& db) {
         const auto& c = s.getColumns()[i];
         values.push_back(menuValue(readLine(c.name + " (" + typeName(c.type) + (s.isNullable(i) ? ", NULL allowed" : "") + "): ")));
     }
-    std::cout << "Record inserted with ID " << db.insertRecord(t, values) << " and saved.\n";
+    const int id = db.insertRecord(t, values);
+    std::cout << "Record inserted with ID " << id << " and saved.\n";
 }
 void findMenu(Database& db) {
     std::string t = readLine("Table name: "), c = readLine("Column to search (or ID): "), v = readLine("Value (NULL = IS NULL): ");
@@ -834,12 +859,14 @@ void updateMenu(Database& db) {
     std::optional<Condition> cond;
     if (!oldV.empty()) cond = eqCondition(c, menuValue(oldV));
     else if (!askYesNo("Really update ALL rows? (y/n): ")) { std::cout << "Cancelled.\n"; return; }
-    std::cout << "Updated " << db.updateRecords(t, c, menuValue(newV), cond) << " record(s).\n";
+    const int n = db.updateRecords(t, c, menuValue(newV), cond);
+    std::cout << "Updated " << n << " record(s).\n";
 }
 void deleteMenu(Database& db) {
     std::string t = readLine("Table name: ");
     int id = readInt("Record ID to delete: ");
-    std::cout << (db.deleteRecord(t, id) ? "Record deleted.\n" : "No record with that ID.\n");
+    const bool ok = db.deleteRecord(t, id);
+    std::cout << (ok ? "Record deleted.\n" : "No record with that ID.\n");
 }
 void dropMenu(Database& db) {
     std::string t = readLine("Table to drop: ");
@@ -953,7 +980,8 @@ void executeSql(Database& db, const std::string& query) {
             p.expectSymbol(')');
         }
         p.finish();
-        std::cout << "Inserted. ID=" << db.insertRecord(t, vals) << "\n";
+        const int id = db.insertRecord(t, vals);
+        std::cout << "Inserted. ID=" << id << "\n";
     } else if (p.acceptKeyword("UPDATE")) {
         std::string t = p.identifier();
         p.expectKeyword("SET");
@@ -961,13 +989,15 @@ void executeSql(Database& db, const std::string& query) {
         Value nv = p.value();
         auto cond = p.where();
         p.finish();
-        std::cout << "Updated " << db.updateRecords(t, sc, nv, cond) << " row(s).\n";
+        const int n = db.updateRecords(t, sc, nv, cond);
+        std::cout << "Updated " << n << " row(s).\n";
     } else if (p.acceptKeyword("DELETE")) {
         p.expectKeyword("FROM");
         std::string t = p.identifier();
         auto cond = p.where();
         p.finish();
-        std::cout << "Deleted " << db.deleteWhere(t, cond) << " row(s).\n";
+        const int n = db.deleteWhere(t, cond);
+        std::cout << "Deleted " << n << " row(s).\n";
     } else if (p.acceptKeyword("DROP")) {
         p.expectKeyword("TABLE");
         std::string t = p.identifier(); p.finish();
@@ -1003,6 +1033,10 @@ void printMenu() {
 }
 
 int main() {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
     try {
         Database db("Sina Database", "database.txt");
         std::cout << "Database loaded. Changes are saved automatically to database.txt.\n";
